@@ -327,14 +327,14 @@ class RouteTest(unittest.TestCase):
 
 
 class InstalledModelsTest(unittest.TestCase):
-    def test_lists_named_and_text_only_installations_with_their_files(self):
+    def test_lists_the_installations_a_server_can_start(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "models"
             weights = Path(directory) / "weights.gguf"
             weights.write_bytes(b"x")
 
-            def install(link, model, files):
-                target = Path(directory) / "assemblies" / link.name
+            def install(link, model, files, assemblies=root / ".resolved"):
+                target = assemblies / f"{len(list(assemblies.glob('*')))}"
                 target.mkdir(parents=True)
                 (target / "model.json").write_text(
                     json.dumps({"model": model, "files": files})
@@ -353,6 +353,14 @@ class InstalledModelsTest(unittest.TestCase):
                 root / "owner" / "gone",
                 "owner/gone",
                 {"model.gguf": {"path": str(Path(directory) / "missing"), "bytes": 1}},
+            )
+            # A link made by hand to an assembly outside .resolved, which a
+            # server refuses to start (assembly.hold): not listed.
+            install(
+                root / "owner" / "by-hand",
+                "owner/by-hand",
+                present,
+                assemblies=Path(directory) / "elsewhere",
             )
             found = router.installed_models(root)
         self.assertEqual(

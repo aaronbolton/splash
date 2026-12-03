@@ -1442,7 +1442,10 @@ each other's. Raise `--max-cache-disk`, or keep each client on one model, to
 keep both.
 
 The models listed are those the app lists: each `OWNER/REPO[:VARIANT]`
-installation, and a model installed with `--language-only` alone. A request
+installation, and a model installed with `--language-only` alone, each linked
+to a model Splash prepared under the models directory's `.resolved`. A link
+made by hand to a model elsewhere is not listed, since a server refuses to
+start it. A request
 cannot load model files on this Mac other than `--model-dir`'s, which has no
 installation of its own. The router listens on a TCP port, and runs each
 model's server behind it on a private UNIX socket in the runtime directory.

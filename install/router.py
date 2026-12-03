@@ -73,8 +73,14 @@ class Installed:
 
 def _present(link):
     """The model ID the assembly at `link` records, while every file it names
-    is on this Mac (as `present` in install/cached.py has it); else None."""
+    is on this Mac (as `present` in install/cached.py has it) and the
+    assembly is one a server can start; else None. A server holds only an
+    assembly Splash prepared, under its models root's .resolved
+    (assembly.hold): a link made by hand to one elsewhere would be listed,
+    then refused when a request names it."""
     try:
+        if link.resolve().parent.name != ".resolved":
+            return None
         record = json.loads((link / "model.json").read_text())
         model = record["model"]
         files = record["files"].values()
