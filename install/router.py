@@ -150,6 +150,9 @@ class Models:
         self.ready = False
         self._active = 0
         self.closed = False
+        # Why the router stops serving: a switch whose model, and the one
+        # loaded before it, both failed to start. None while it serves.
+        self.failure = None
 
     def installed(self):
         return self._catalog()
@@ -237,7 +240,19 @@ class Models:
                 error=True,
             )
             self._stop_process()
-            self._launch(fallback)
+            try:
+                self._launch(fallback)
+            except SwitchFailed as again:
+                # No model loads: the router stops, the failure in its record,
+                # as a start of `splash serve` that fails does, rather than
+                # say loading while it serves nothing.
+                diagnostics.print_line(
+                    f"{fallback.model} failed to start again: {again}", error=True
+                )
+                with self._condition:
+                    self.failure = again.failure
+                    self.closed = True
+                    self._condition.notify_all()
             raise failure
         finally:
             with self._condition:
@@ -740,6 +755,12 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
         )
         while True:
             time.sleep(1)
+            if models.failure is not None:
+                serve_record.failed(record, models.failure)
+                diagnostics.print_line(
+                    f"Error · {models.failure['message']}", error=True
+                )
+                return 1
             if models.exited() and models.target is None:
                 # Its server stopped serving: the router does too, as the
                 # server would have.

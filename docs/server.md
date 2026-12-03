@@ -1243,8 +1243,21 @@ A switch takes as long as a start of that model. While one is under way,
 serve record says `loading`, then `warming` and `ready` again, so the app
 follows it as it follows a start of its own. A switch that fails answers its
 request with `503` and `model_load_failed`, and the model loaded before it
-loads again. Clients that keep asking for different models make every request
-load a model, so give each client the model it keeps.
+loads again. When that one fails to load too, as on a Mac whose memory no
+longer holds it, no model is left to serve: the server stops, its serve record
+says `failed` with that second failure, and the app shows it as it shows a
+start that failed. Clients that keep asking for different models make every
+request load a model, so give each client the model it keeps.
+
+A switch also costs the [SSD cache](#ssd-cache) its conversations. Without
+`--persistent-cache` the cache lasts one model's run, so each switch starts the
+next model's cache empty, and switching back prefills every prompt from the
+start. With it, each model keeps its own cache across switches, but the caches
+share one quota (`--max-cache-disk`), and the model that runs removes the others'
+oldest caches first when it needs room ([persistent cache](#persistent-cache)):
+two models that take turns under a quota that holds one model's history evict
+each other's. Raise `--max-cache-disk`, or keep each client on one model, to
+keep both.
 
 The models listed are those the app lists: each `OWNER/REPO[:VARIANT]`
 installation, and a model installed with `--language-only` alone. A request

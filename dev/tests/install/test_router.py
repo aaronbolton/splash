@@ -97,17 +97,20 @@ class Fakes:
 
     def __init__(self):
         self.started = []
+        # Models whose next starts fail, as a model that no longer fits does.
+        self.broken = set()
         self.lock = threading.Lock()
 
     def spawn(self, installed, socket_path, record):
         with self.lock:
             self.started.append(installed.model)
+            broken = installed.model in self.broken
         return subprocess.Popen(
             [
                 sys.executable,
                 "-c",
                 FAKE_SERVER,
-                installed.model,
+                f"fail/{installed.model}" if broken else installed.model,
                 socket_path,
                 str(record),
             ]
@@ -240,6 +243,19 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(self.post({})[1]["served_by"], "a/one")
         self.assertEqual(self.fakes.started, ["a/one", "fail/three", "a/one"])
 
+    def test_a_switch_whose_model_before_fails_too_stops_serving(self):
+        self.fakes.broken.add("a/one")
+        status, answer = self.post({"model": "fail/three"})
+        self.assertEqual(status, 503)
+        self.assertIn("cannot load fail/three", answer["error"]["message"])
+        self.assertEqual(self.fakes.started, ["a/one", "fail/three", "a/one"])
+        # The router no longer says it loads: its failure is the second start's.
+        self.assertTrue(self.models.closed)
+        self.assertIn("cannot load fail/a/one", self.models.failure["message"])
+        status, answer = self.post({})
+        self.assertEqual(status, 503)
+        self.assertEqual(self.fakes.started, ["a/one", "fail/three", "a/one"])
+
     def test_a_stream_passes_through_as_it_comes(self):
         status, raw = self.request("POST", "/stream", {})
         self.assertEqual(status, 200)
@@ -248,6 +264,66 @@ class RouterTest(unittest.TestCase):
     def test_a_loopback_host_reaches_the_server_as_it_is(self):
         port = self.server.server_address[1]
         self.assertEqual(self.post({})[1]["host"], f"127.0.0.1:{port}")
+
+
+class RouteTest(unittest.TestCase):
+    def test_route_ends_with_the_failure_once_no_model_starts(self):
+        import argparse
+        import signal
+        import socket
+
+        from install import paths
+
+        handlers = {n: signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in handlers.items()])
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        fakes = Fakes()
+        catalog = installed("a/one", "fail/three")
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            record = runtime / "serve.json"
+            args = argparse.Namespace(
+                model="a/one", language_only=False, host="127.0.0.1", port=port
+            )
+            answers = []
+
+            def client():
+                deadline = time.monotonic() + 20
+                while (
+                    not record.exists()
+                    or json.loads(record.read_text())["phase"] != "ready"
+                ):
+                    if time.monotonic() > deadline:
+                        return
+                    time.sleep(0.05)
+                fakes.broken.add("a/one")
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                connection.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps({"model": "fail/three"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                answers.append(connection.getresponse().status)
+
+            thread = threading.Thread(target=client)
+            thread.start()
+            with mock.patch.object(paths, "RUNTIME", runtime):
+                status = router.route(
+                    args,
+                    "/models/a/one",
+                    record,
+                    spawn=fakes.spawn,
+                    catalog=lambda: catalog,
+                )
+            thread.join()
+            written = json.loads(record.read_text())
+        self.assertEqual(status, 1)
+        self.assertEqual(answers, [503])
+        self.assertEqual(written["phase"], "failed")
+        self.assertIn("cannot load fail/a/one", written["failure"]["message"])
 
 
 class InstalledModelsTest(unittest.TestCase):
