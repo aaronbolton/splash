@@ -273,6 +273,9 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
   // too).
   static constexpr std::string_view modelType = "inkling2_loop_text";
   static constexpr std::string_view ggufArchitecture = "inkling2_loop";
+  // Its vision tower (ops::kInklingVisionLayout), from its GGUF's inkling2v
+  // mmproj or a checkpoint's tensors (model/InklingVision.hpp).
+  static constexpr ops::VisionTower visionTower = ops::VisionTower::Inkling;
   // Its layers attend through relative attention (ops::RelativeAttention),
   // not the shared attention, in two variants: a full layer's over its whole
   // history, its queries and relative states scaled by their rows' positions,
@@ -288,6 +291,11 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 2> relativeAttention() const noexcept {
     return {fullAttention(), slidingAttention()};
   }
+  // A later pass's layers' inputs pass through message gates, and every
+  // layer's mix its block residual (below), whose decode kernels follow a
+  // step's rows (ops::ExecutionPlans::decodeRowClasses).
+  [[nodiscard]] constexpr bool messageGates() const noexcept { return loopPasses > 1; }
+  [[nodiscard]] constexpr bool blockResidualMixes() const noexcept { return true; }
 
   // Its weight layers, and the loop: weight layers loopFirstLayer to
   // loopEndLayer - 1 run loopPasses times a token, with their weights shared;
@@ -339,10 +347,8 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
 
   // Inkling-2-Mini's, its first family (kFamilies).
   constexpr Inkling2LoopLayout()
-      : QwenHybridLayout{{// Served up to Splash's serving ceiling of 1,010,000 tokens
-                          // (serve_options.MAX_YARN_CONTEXT_TOKENS, which every family's served
-                          // context stays within), below its own window (modelContextTokens) until
-                          // that ceiling is raised; it has no RoPE to stretch.
+      : QwenHybridLayout{{// Served up to 1,010,000 tokens, below its own window
+                          // (modelContextTokens); it has no RoPE to stretch.
                           .nativeContextTokens = 1'010'000,
                           // Its applications (applications()).
                           .layers = 48,
@@ -391,7 +397,11 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
                           .expertSelectionBias = true,
                           .expertRoutedScale = 8.0F,
                           .expertGateSoftcap = 4,
-                          .expertUpSoftcap = 25},
+                          .expertUpSoftcap = 25,
+                          // Its activations are bf16 unless a start gives --activations auto: int8 ones took
+                          // about 3% off its GGUFs' prefill and 8% off its MLX 4-bit pack's, and nothing off a
+                          // decode step, for the rounding of every prefill row (measured 2026-11-27).
+                          .activations = ops::Int8Activations::Off},
                          "Inkling-2-Mini"} {
     // An application slides as its weight layer does; none rotates.
     slidingLayers = schedule().slidingApplications();
@@ -502,6 +512,25 @@ struct Inkling2LoopMessageWeights final {
   metal::MetalBuffer queries;
   std::array<Inkling2LoopGateWeights, 4> gates;
 };
+
+// A call of fused message gates (ops::MessageGate), gates [first, end) of a
+// loop layer's (Inkling2LoopMessageWeights::gates): the kernels take a call's
+// weights in one format, so a source that stores them in two is planned with
+// the call's BF16 rows widened to F32.
+struct Inkling2LoopGateCall final {
+  uint32_t first = 0;
+  uint32_t end = 0;
+};
+// A loop layer's two calls: its mixer's, the gates of its q, k and v inputs,
+// and its FFN's one.
+inline constexpr std::array<Inkling2LoopGateCall, 2> kInkling2LoopGateCalls{{{0, 3}, {3, 4}}};
+static_assert(kInkling2LoopGateCalls[0].first == 0 && kInkling2LoopGateCalls[0].end == kInkling2LoopGateCalls[1].first &&
+                  kInkling2LoopGateCalls[1].end == std::tuple_size_v<decltype(Inkling2LoopMessageWeights::gates)>,
+              "a loop layer's calls take its gates in order, each once");
+// The call a loop layer's gate `gate` is of.
+[[nodiscard]] constexpr Inkling2LoopGateCall inkling2LoopGateCall(size_t gate) noexcept {
+  return kInkling2LoopGateCalls[gate < kInkling2LoopGateCalls[0].end ? 0 : 1];
+}
 
 // A sliding layer's one norm of its mixer's input (attn_norm), which its q,
 // k and v inputs each take (one row but where messages gate them apart).

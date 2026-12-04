@@ -27,6 +27,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -70,6 +71,19 @@ class ModelFamily:
     # loads from the target repository unless --language-only. The models of
     # a family without one serve text only, whatever their repository holds.
     vision: bool = True
+    # How its tower takes images (server/images.py), and the weight types of
+    # the GGUF vision projectors (mmproj) an installation loads for it, in
+    # the order it prefers them when a repository holds several
+    # (upstream.select_vision). Qwen's tower loads only exact ones, which
+    # preparation copies or converts without rounding; Inkling's also Q8_0,
+    # last, whose projections preparation keeps in Q8_0.
+    image_format: ImageFormat = QWEN_IMAGES
+    projectors: tuple[str, ...] = ("BF16", "F32", "F16")
+    # Whether a source whose tower the installer refuses serves text, with
+    # the refusal noted, rather than being refused: Inkling 2's, many of whose
+    # conversions hold no tower, and which 1.7.2 served as text only. Another
+    # family's such source asks for --language-only.
+    text_fallback: bool = False
 
 
 FAMILIES = (
@@ -88,15 +102,27 @@ FAMILIES = (
         QWEN,
         QWEN_SAMPLING,
     ),
+    # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
+    # draft is RadixArk's, whose attention is causal over 16 query heads.
+    ModelFamily(
+        "Qwen4-35B-A3B",
+        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        QWEN,
+        QWEN_SAMPLING,
+    ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
-    # Its vision tower is not served yet.
+    # Its vision tower is its release's and its MLX conversions' own, and an
+    # inkling2v projector beside its GGUFs: Unsloth publishes it in BF16, F16
+    # and F32, ggml-org in BF16 and Q8_0.
     ModelFamily(
         "Inkling-2-Mini",
         "incoai/Inkling-2-Mini-DFlash2",
         INKLING2,
         INKLING2_SAMPLING,
-        vision=False,
+        image_format=INKLING_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0"),
+        text_fallback=True,
     ),
 )
 
@@ -120,8 +146,9 @@ def option_report(engine_facts):
     the model, and whether it turns the reasoning on and off). Each family's
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
-    and the context its models serve: their native window, and the most past
-    it, with YaRN."""
+    the context its models serve: their native window, and the most past
+    it, with YaRN; its models' default --activations; and the sampling a
+    request of them gets where it names none."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -139,6 +166,12 @@ def option_report(engine_facts):
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
+            "activations": engine["activations"],
+            "sampling": {
+                "temperature": family.sampling.temperature,
+                "top_p": family.sampling.top_p,
+                "top_k": family.sampling.top_k,
+            },
         }
     return report
 
