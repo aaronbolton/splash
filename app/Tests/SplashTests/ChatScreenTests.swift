@@ -457,18 +457,20 @@ extension ChatScreenTests {
     /// tall, 240 points shrinking to 110 over the first 60 ms of its travel.
     @Test func theComposerIsAsTallAsWhatItHoldsAsItsChatOpens() async throws {
         let opening = try await Self.opening("splash-chat-card")
-        let before = try #require(Self.card(in: opening.before.card), "the card before")
-        let still = try #require(Self.card(in: opening.still.card), "the card once still")
+        /// Where `strip` is kept, to tell a card not drawn from one drawn otherwise.
+        func kept(_ strip: NSBitmapImageRep, _ name: String) -> String {
+            let file = FileManager.default.temporaryDirectory.appending(path: "composer-card-\(name)-\(UUID().uuidString).png")
+            try? strip.representation(using: .png, properties: [:])?.write(to: file)
+            return file.path(percentEncoded: false)
+        }
+        let before = try #require(Self.card(in: opening.before.card), "the card before, in \(kept(opening.before.card, "before"))")
+        let still = try #require(Self.card(in: opening.still.card), "the card once still, in \(kept(opening.still.card, "still"))")
         #expect(before.height > still.height + 100, "the card before, \(before), and once still, \(still)")
         let frames = opening.drawn.map { (ms: $0.ms, card: Self.card(in: $0.card)) }
         // A frame with no card found is kept, to tell a card not drawn from one drawn otherwise.
-        let kept = zip(opening.drawn, frames).filter { $1.card == nil }.map { drawn, _ in
-            let file = FileManager.default.temporaryDirectory.appending(path: "composer-card-\(drawn.ms)ms-\(UUID().uuidString).png")
-            try? drawn.card.representation(using: .png, properties: [:])?.write(to: file)
-            return file.path(percentEncoded: false)
-        }
+        let missing = zip(opening.drawn, frames).filter { $1.card == nil }.map { drawn, _ in kept(drawn.card, "\(drawn.ms)ms") }
         #expect(frames.allSatisfy { $0.card.map { abs($0.height - still.height) <= 2 } ?? false },
-                "the card per frame, \(frames), once still \(still); the frames without one in \(kept)")
+                "the card per frame, \(frames), once still \(still); the frames without one in \(missing)")
         let buttons = [before.button] + frames.compactMap(\.card?.button)
         #expect(zip(buttons, buttons.dropFirst()).allSatisfy { $1 >= $0 - 1 }, "its button per frame from before: \(buttons)")
     }
@@ -485,13 +487,15 @@ extension ChatScreenTests {
             return g - r > 0.3 && b > 0.4
         }
         guard let first = teal.first, let last = teal.last else { return nil }
-        // The hairline, a gray between the card's ground and ink, past the end of its row of controls:
-        // its ink in this row and the next, as a card moving between whole pixels draws it half in
-        // each (a 1x display: 0.953 in two rows where it is 0.92 in one, on the Mac mini M6).
+        // The hairline, a gray past the end of its row of controls, the first from the button out,
+        // as the card's ground alone is between: its ink in this row and the next, as a card moving
+        // between whole pixels draws it half in each (a 1x display: 0.953 in two rows where it is
+        // 0.92 in one, on the Mac mini M6). However dark: a Mac that increases contrast draws the
+        // separator near black, which a bound to light grays found no card in.
         func ink(_ y: Int) -> Double {
             guard rows.contains(y) else { return 0 }
             let (r, g, b) = color(Int((cardEnd.width - 10) * scale), y)
-            return max(r, g, b) - min(r, g, b) < 0.04 && (r + g + b) / 3 > 0.5 ? 1 - (r + g + b) / 3 : 0
+            return max(r, g, b) - min(r, g, b) < 0.04 ? 1 - (r + g + b) / 3 : 0
         }
         func hairline(_ y: Int) -> Bool { ink(y) + ink(y + 1) > 0.06 }
         guard let top = rows.prefix(first).last(where: hairline), let bottom = rows.suffix(from: last).first(where: hairline)

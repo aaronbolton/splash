@@ -916,13 +916,19 @@ extension ServerScreenTests {
                                            size: ServerPictures.size, appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.3)
-        /// The middle, in points from the window's top, of the dark pixels from `left` to `right`
-        /// points in, in the page's part.
+        /// The middle, in points from the window's top, of the dark gray pixels, text's ink, from
+        /// `left` to `right` points in, in the page's part. Gray alone: the green section over the
+        /// row, under the label and the title alike, is only just lighter than the ink's bound, and
+        /// darker than it where the Mac increases contrast or its display draws it so, which put a
+        /// frame's dimmed title, its column all green, 27.5 points over the label.
         func middle(_ picture: NSBitmapImageRep, _ left: CGFloat, _ right: CGFloat) -> CGFloat? {
             let rows = Self.page(picture, of: window, left: left, right: right), bytes = picture.bitsPerPixel / 8
+            let first = picture.bitmapFormat.contains(.alphaFirst) ? 1 : 0
             let dark = rows.indices.filter { y in
-                stride(from: 0, to: rows[y].count - 2, by: bytes).contains { i in
-                    (Int(rows[y][rows[y].startIndex + i]) + Int(rows[y][rows[y].startIndex + i + 1]) + Int(rows[y][rows[y].startIndex + i + 2])) / 3 < 110
+                stride(from: 0, to: rows[y].count - 2 - first, by: bytes).contains { i in
+                    let at = rows[y].startIndex + i + first
+                    let channels = [Int(rows[y][at]), Int(rows[y][at + 1]), Int(rows[y][at + 2])]
+                    return channels.reduce(0, +) / 3 < 110 && channels.max()! - channels.min()! < 40
                 }
             }
             guard let first = dark.first, let last = dark.last else { return nil }

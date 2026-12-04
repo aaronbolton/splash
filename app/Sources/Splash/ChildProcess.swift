@@ -33,10 +33,15 @@ final class ChildProcess: @unchecked Sendable {
 
     /// Starts `command` as `init(command:environment:log:exited:)` does, but with standard output
     /// and error to `output`, an open descriptor, as a pipe's writing end, which stays open here.
+    /// `ownSession` starts it in a session of its own, its process group the session's, with no
+    /// controlling terminal: for an interactive shell, which otherwise opens the terminal an app
+    /// started from one has (swift test, or the app's binary run in Terminal) and, its group not
+    /// the terminal's foreground one, stops itself on it until it is killed.
     init(
         command: [String],
         environment: [String: String],
         output: Int32,
+        ownSession: Bool = false,
         exited: @escaping @MainActor (Int32) -> Void
     ) throws {
         var actions: posix_spawn_file_actions_t?
@@ -49,13 +54,14 @@ final class ChildProcess: @unchecked Sendable {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        // Its own process group; no descriptor but 0-2 inherited; default signal handling and an
-        // empty signal mask, whatever this app set for itself.
+        // Its own process group (that of its own session where asked, which setsid makes, its ID
+        // the program's either way); no descriptor but 0-2 inherited; default signal handling and
+        // an empty signal mask, whatever this app set for itself.
         posix_spawnattr_setflags(
             &attributes,
-            Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF
-                | POSIX_SPAWN_SETSIGMASK))
-        posix_spawnattr_setpgroup(&attributes, 0)
+            Int16((ownSession ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP) | POSIX_SPAWN_CLOEXEC_DEFAULT
+                | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        if !ownSession { posix_spawnattr_setpgroup(&attributes, 0) }
         var signals = sigset_t()
         sigemptyset(&signals)
         posix_spawnattr_setsigmask(&attributes, &signals)

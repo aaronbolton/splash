@@ -292,7 +292,11 @@ struct DrawerTests {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-zdotdir-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let zsh = Shell(path: "/bin/zsh", arguments: [], name: "zsh")
+        // The startup files of this folder alone: ZDOTDIR keeps the user's own out, -d the Mac's
+        // global ones (/etc/zprofile, /etc/zshrc and what they source), whatever this Mac has
+        // there. Run from a terminal, as swift test is, the shell has one it could stop itself on
+        // (`ChildProcess`'s ownSession), which this would then wait out to the limit.
+        let zsh = Shell(path: "/bin/zsh", arguments: ["-d"], name: "zsh")
         var environment = ProcessInfo.processInfo.environment.filter { !Runtime.takesShellSetting($0.key) }
         environment["ZDOTDIR"] = folder.path
         try """

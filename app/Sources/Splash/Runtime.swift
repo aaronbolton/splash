@@ -171,7 +171,8 @@ struct Runtime: Sendable {
         let script = "printf '\\0\(marker)\\0'; \(shellSettingsCommand); printf '\(marker)\\0'"
         let (ended, end) = AsyncStream<Int32>.makeStream()
         let child = try? ChildProcess(command: [shell.path] + shell.arguments + ["-i", "-l", "-c", script],
-                                      environment: environment, output: ends[1], exited: { end.yield($0); end.finish() })
+                                      environment: environment, output: ends[1], ownSession: true,
+                                      exited: { end.yield($0); end.finish() })
         close(ends[1])
         guard let child else {
             _ = output.finish()
