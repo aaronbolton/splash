@@ -329,6 +329,57 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
   }
 }
 
+// Fused tensors (withFusedLayers: attn_qkv_gate, ssm_beta_alpha,
+// hc_*_down_inject), each a tensor of two parts' rows, prepare into the images
+// of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe
+// with F32 and with BF16 alpha/beta, and of qwen4exp with its down projections
+// and injection weights Q8_0 and BF16.
+void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &directory) {
+  // `name` as a tensor of `type` of random values.
+  const auto retype = [](std::vector<Tensor> &tensors, const std::string &name, uint32_t type, uint32_t seed) {
+    Tensor &tensor = tensorNamed(tensors, name);
+    tensor.type = type;
+    std::vector<Tensor> one{tensor};
+    randomize(one, seed);
+    tensor.data = std::move(one.front().data);
+  };
+  struct Case {
+    std::string name;
+    SmallTarget target;
+  };
+  std::vector<Case> cases;
+  cases.push_back({"qwen35, Q8_0 alpha/beta", smallTarget(false)});
+  retype(cases.back().target.tensors, "blk.0.attn_gate.weight", kQ4_K, 1601);
+  cases.push_back({"qwen35moe, F32 alpha/beta", smallTarget(true)});
+  retype(cases.back().target.tensors, "blk.0.attn_gate.weight", kQ8_0, 1602);
+  cases.push_back({"qwen35moe, BF16 alpha/beta", cases.back().target});
+  for (const char *name : {"blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"})
+    retype(cases.back().target.tensors, name, model::ggml::kBF16, 1603);
+  for (const uint32_t hyper : {kQ8_0, uint32_t{model::ggml::kBF16}}) {
+    SmallTarget target;
+    target.geometry = qwen4ExpGeometry();
+    TensorTypes types = qwen4ExpTypes();
+    for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
+                             "hc_ffn_inject.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight",
+                             "output_hc_up.weight"})
+      types[name] = hyper;
+    target.tensors = targetTensors(target.geometry, types);
+    randomize(target.tensors, 1610 + hyper);
+    cases.push_back({std::string("qwen4exp, ") + (hyper == kQ8_0 ? "Q8_0" : "BF16") + " down/injection",
+                     std::move(target)});
+  }
+  for (size_t index = 0; index < cases.size(); ++index) {
+    const Case &c = cases[index];
+    const model::QwenTargetDimensions &g = c.target.geometry;
+    const auto separate = directory / ("separate-" + std::to_string(index) + ".gguf");
+    const auto fused = directory / ("fused-" + std::to_string(index) + ".gguf");
+    writeGguf(separate, c.target.tensors, g);
+    writeGguf(fused, withFusedLayers(c.target.tensors, g), g);
+    check(preparedImages(backend, fused, g) == preparedImages(backend, separate, g),
+          "llama.cpp's fused tensors prepare into the images of the tensors they hold (" + c.name + ")");
+  }
+}
+
 // The MoE layer with its router, shared-expert scalar gate and norms in 16-bit
 // floats, as some GGUFs store them, but the scalar gate in `gate`, BF16 or
 // Q8_0: the BF16 router's rows as stored, which the float projection runs, and
@@ -1869,13 +1920,16 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
     }
     return digests;
   };
-  std::vector<std::string> release, converted;
+  // The release's and its GGUF's images as published, which the checks after
+  // the two passes compare with: the Q8_0 pass writes other images.
+  std::vector<std::string> publishedRelease, publishedGguf;
   const std::array<const char *, kNamings> namings{"its release's", "oMLX's", "mlx-vlm's", "mlx-lm's"};
   const auto path = directory / "inkling2.gguf";
   splash::test::writeFile(path, test_gguf::file(inkling2Metadata(g), gguf));
   using model::gguf::Float16Weights;
   for (const Float16Weights weights : {Float16Weights::Published, Float16Weights::Q8_0}) {
     const std::string mode = weights == Float16Weights::Q8_0 ? " under q8" : " as published";
+    std::vector<std::string> release;
     for (int naming = 0; naming < kNamings; ++naming) {
       const auto root = directory / ("inkling2-" + std::to_string(naming));
       splash::test::writeSyntheticShard(root / "target" / "model.safetensors", shards[naming]);
@@ -1919,12 +1973,17 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                 mode);
     }
     model::WeightSource source(path);
-    converted = written(model::ggufTargetPlan(g).images(model::GgufFile(source), {.weights = weights}));
+    const std::vector<std::string> converted =
+        written(model::ggufTargetPlan(g).images(model::GgufFile(source), {.weights = weights}));
     bool same = converted.size() == release.size();
     for (size_t image = 0; same && image < converted.size(); ++image)
       same = converted[image] == release[image] ||
              (image < g.weightLayers && image + g.blockResidualPeriod >= g.weightLayers);
     check(same, "Inkling-2-Mini's release writes its GGUF's images, but its MXFP8 experts'" + mode);
+    if (weights == Float16Weights::Published) {
+      publishedRelease = release;
+      publishedGguf = converted;
+    }
   }
 
   // The release's own format, BF16 gates in every call: kept as stored, so
@@ -1949,7 +2008,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   model::WeightSource bfloatSource(bfloatPath);
   const std::vector<std::string> keptConverted =
       written(model::ggufTargetPlan(g).images(model::GgufFile(bfloatSource), {}));
-  bool keeps = kept != release && keptConverted.size() == kept.size();
+  bool keeps = kept != publishedRelease && keptConverted.size() == kept.size();
   for (size_t image = 0; keeps && image < kept.size(); ++image)
     keeps = keptConverted[image] == kept[image] ||
             (image < g.weightLayers && image + g.blockResidualPeriod >= g.weightLayers);
@@ -1967,7 +2026,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   const auto mixedPath = directory / "inkling2-mixed-gates.gguf";
   splash::test::writeFile(mixedPath, test_gguf::file(inkling2Metadata(g), mixedGguf));
   model::WeightSource mixedSource(mixedPath);
-  check(written(model::ggufTargetPlan(g).images(model::GgufFile(mixedSource), {})) == converted,
+  check(written(model::ggufTargetPlan(g).images(model::GgufFile(mixedSource), {})) == publishedGguf,
         "an Inkling-2-Mini GGUF whose gates mix BF16 and F32 widens them to its F32 GGUF's images");
 
   // The fixture's F32 gates hold BF16's values, as a GGUF's and
@@ -2035,6 +2094,7 @@ int main(int argc, char **argv) {
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
     guarded("preparation of BF16 and F16 alpha/beta", [&] { checkFloatAlphaBeta(backend, directory.path()); });
+    guarded("preparation of llama.cpp's fused tensors", [&] { checkFusedTensors(backend, directory.path()); });
     guarded("preparation of 16-bit float routers, gates and norms",
             [&] {
               for (const Fmt gate : {BF16, Q80}) checkSixteenBitFloats(backend, directory.path(), gate);

@@ -297,6 +297,46 @@ class UpstreamTest(unittest.TestCase):
         ):
             upstream.check_model("mlx-affine", "none", config)
 
+    def test_gguf_selection_passes_over_mtp_heads_and_importance_matrices(self):
+        # ggml-org/Qwen4-35B-A3B-GGUF's files: an MTP head beside each quant
+        # and an importance matrix at the root are no targets, so each
+        # quant's name selects it; its BF16 file is selected too, which the
+        # installer's header check then refuses as unquantized.
+        files = {
+            "Qwen4-35B-A3B-BF16.gguf",
+            "Qwen4-35B-A3B-Q4_K_M.gguf",
+            "Qwen4-35B-A3B-Q6_K.gguf",
+            "Qwen4-35B-A3B-Q8_0.gguf",
+            "imatrix-Qwen4-35B-A3B.gguf",
+            "mmproj-Qwen4-35B-A3B-BF16.gguf",
+            "mtp-Qwen4-35B-A3B-BF16.gguf",
+            "mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+            "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        }
+        for variant in ("Q4_K_M", "Q6_K", "Q8_0", "BF16"):
+            self.assertEqual(
+                upstream.select_gguf(files, variant),
+                ([f"Qwen4-35B-A3B-{variant}.gguf"], False),
+            )
+        self.assertEqual(
+            [target.files for target in upstream.root_targets(files)],
+            [
+                (f"Qwen4-35B-A3B-{variant}.gguf",)
+                for variant in ("BF16", "Q4_K_M", "Q6_K", "Q8_0")
+            ],
+        )
+        # unsloth's Flash-Next repository keeps an MTP head at its root too.
+        self.assertEqual(
+            upstream.select_gguf(
+                {
+                    "Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00001.gguf",
+                    "mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+                },
+                "Q8_0",
+            ),
+            (["Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00001.gguf"], False),
+        )
+
     def test_gguf_selection_is_exact_and_takes_split_variant_folders(self):
         files = {
             "Qwen3.8-27B-UD-Q4_K_M.gguf",
@@ -451,6 +491,24 @@ class UpstreamTest(unittest.TestCase):
                 ),
             ):
                 upstream.select_gguf(folders, variant)
+
+    def test_bonsai_25_pq2_0_is_its_plain_file(self):
+        files = {
+            "Ternary-Bonsai-2.5-27B-PQ2_0.gguf",
+            "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+            "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
+            "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+            "Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+            "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+            "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf",
+            "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+        }
+        # A variant names its own file, never the file whose name only starts
+        # with it, and no projector is a target.
+        self.assertEqual(
+            upstream.select_gguf(files, "PQ2_0"),
+            (["Ternary-Bonsai-2.5-27B-PQ2_0.gguf"], False),
+        )
 
     def test_a_root_split_gguf_is_one_target(self):
         parts = [f"Model-Q1_0-0000{n}-of-00003.gguf" for n in (1, 2, 3)]
